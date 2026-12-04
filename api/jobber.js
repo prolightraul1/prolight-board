@@ -664,6 +664,34 @@ module.exports = async (req, res) => {
       if (!dry) await putDocs([{ coll: "fin", id: "payroll", data: { ...pay, rates } }]);
       return res.status(200).json({ dry, from: FROM, out });
     }
+    if (action === "addhours") {
+      // q = Name~rate~YYYY-MM-DD@HH:MM-HH:MM,YYYY-MM-DD@HH:MM-HH:MM[~dry]  (Eastern time; an end before the start runs past midnight)
+      // Adds manual clock entries and pays them at that hourly rate on those days only; the person's plan is unchanged on other days.
+      if (!process.env.CRON_SECRET || req.headers.authorization !== "Bearer " + process.env.CRON_SECRET) return res.status(401).json({ error: "Not allowed" });
+      const [who, rateTxt, shiftsTxt, dryTxt] = String(req.query.q || "").split("~"), rate = +rateTxt, dry = dryTxt === "dry";
+      if (!(rate > 0)) return res.status(400).json({ error: "rate?" });
+      const [staff, finRows] = await Promise.all([sb("/rest/v1/staff?select=id,name,active"), sb("/rest/v1/docs?coll=eq.fin&id=eq.payroll&select=data")]);
+      const p = staff.find((x) => x.active && String(x.name || "").toLowerCase().startsWith(String(who || "").toLowerCase()));
+      if (!p) return res.status(400).json({ error: "who is " + who });
+      const etIso = (d, hm) => { const probe = new Date(d + "T12:00:00Z"); const off = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", timeZoneName: "shortOffset" }).formatToParts(probe).find((x) => x.type === "timeZoneName").value.replace("GMT", "") || "+0"; const [oh, om] = off.split(":"); const sign = off.startsWith("-") ? -1 : 1; return new Date(Date.parse(d + "T" + hm + ":00Z") - sign * (Math.abs(+oh) * 60 + (+om || 0)) * 60000).toISOString(); };
+      const addDay = (d, n) => new Date(Date.parse(d + "T12:00:00Z") + n * 864e5).toISOString().slice(0, 10);
+      const shifts = String(shiftsTxt || "").split(",").filter(Boolean).map((t) => { const m = t.match(/^(\d{4}-\d{2}-\d{2})@(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/); if (!m) throw new Error("bad shift " + t); const pad = (x) => x.padStart(5, "0"); const inn = etIso(m[1], pad(m[2])); let out = etIso(m[1], pad(m[3])); if (out <= inn) out = etIso(addDay(m[1], 1), pad(m[3])); return { day: m[1], in: inn, out, hrs: Math.round((Date.parse(out) - Date.parse(inn)) / 36e3) / 100 }; });
+      const days = [...new Set(shifts.map((x) => x.day))].sort();
+      const clocks = await sb(`/rest/v1/docs?coll=eq.log&data->>kind=eq.clock&data->>by=eq.${p.id}&select=id,data`);
+      const already = clocks.filter((c) => c.data.in && days.some((d) => { const t = Date.parse(c.data.in); return t >= Date.parse(etIso(d, "00:00")) && t < Date.parse(etIso(addDay(d, 1), "00:00")); })).map((c) => ({ in: c.data.in, out: c.data.out }));
+      const pay = (finRows[0] || {}).data || {}, rates = { ...(pay.rates || {}) }, r = { ...(rates[p.id] || {}) };
+      const planAt = (plans, d) => { const ps = plans.filter((q) => q.from && q.from <= d).sort((a, b) => a.from.localeCompare(b.from)); const base = { rate: +r.rate || 0, jobPct: 0, mgmtPct: 0 }; const { from, ...rest } = ps.length ? { ...base, ...ps[ps.length - 1] } : { from: "", ...base }; return rest; };
+      const orig = [...(r.plans || [])]; let plans = orig.filter((q) => !days.includes(q.from));
+      for (const d of days) { plans.push({ ...planAt(orig, d), from: d, rate }); const nx = addDay(d, 1); if (!days.includes(nx) && !orig.some((q) => q.from === nx)) plans.push({ ...planAt(orig, nx), from: nx }); }
+      r.plans = plans.sort((a, b) => a.from.localeCompare(b.from)); rates[p.id] = r;
+      const now = new Date().toISOString();
+      const rows = shifts.map((x, i) => ({ coll: "log", id: "hrs-" + p.id.slice(0, 8) + "-" + x.day + "-" + i, data: { kind: "clock", general: true, where: "", jobId: "", visitId: "", by: p.id, in: x.in, out: x.out, auto: false, at: now, edited: "office", manual: true, note: "Added by office at $" + rate + "/hr" } }));
+      if (already.length) return res.status(409).json({ error: "already has clock entries on those days", count: already.length, days: already.map((c) => String(c.in).slice(0, 16)) });
+      if (!dry) await putDocs([...rows, { coll: "fin", id: "payroll", data: { ...pay, rates } }]);
+      const hrs = shifts.reduce((t, x) => t + x.hrs, 0);
+      // keep the reply small: the workflow log is public
+      return res.status(200).json({ dry, shifts: shifts.map((x) => x.day + " " + x.hrs + "h"), hrs: Math.round(shifts.reduce((t, x) => t + x.hrs, 0) * 100) / 100, planDays: r.plans.filter((q) => q.from >= days[0] && q.from <= addDay(days[days.length - 1], 1)).map((q) => q.from) });
+    }
     if (action === "custompay") {
       // q = jobId~Name:fraction,Name:fraction[~YYYY-MM-DD:CrewName]  → custom pay split on the job, optionally add an install day for a crew
       if (!process.env.CRON_SECRET || req.headers.authorization !== "Bearer " + process.env.CRON_SECRET) return res.status(401).json({ error: "Not allowed" });
