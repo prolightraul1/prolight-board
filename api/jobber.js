@@ -668,7 +668,7 @@ module.exports = async (req, res) => {
       // q = hours back (default 72). Read-only: settings changes, deletes, and per-minute counts of job/fin edits (ids and field names only, no customer data)
       if (!process.env.CRON_SECRET || req.headers.authorization !== "Bearer " + process.env.CRON_SECRET) return res.status(401).json({ error: "Not allowed" });
       const since = new Date(Date.now() - (+req.query.q || 72) * 36e5).toISOString();
-      const rows = await sb(`/rest/v1/audit?at=gte.${encodeURIComponent(since)}&kind=in.(insert,update,delete)&select=at,who,kind,coll,doc_id,info&order=at.asc&limit=5000`);
+      const rows = await sb(`/rest/v1/audit?at=gte.${encodeURIComponent(since)}&kind=in.(insert,update,delete)&coll=in.(settings,staff,jobs,fin,clients)&select=at,who,kind,coll,doc_id,info&order=at.desc&limit=5000`);
       const staff = await sb("/rest/v1/staff?select=id,name");
       const nm = (id) => ((staff.find((x) => x.id === id) || {}).name || String(id || "").slice(0, 8)).split(" ")[0];
       const settings = rows.filter((r) => r.coll === "settings" || r.coll === "staff" || r.kind === "delete").map((r) => ({ at: r.at.slice(0, 19), who: nm(r.who), kind: r.kind, coll: r.coll, doc: r.doc_id, fields: (r.info || {}).fields, crewsBefore: r.coll === "settings" ? String(JSON.stringify(((r.info || {}).before || {}).crews || "")).slice(0, 400) : undefined, crewsAfter: r.coll === "settings" ? String(JSON.stringify(((r.info || {}).after || {}).crews || "")).slice(0, 400) : undefined }));
