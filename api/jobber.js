@@ -676,6 +676,16 @@ module.exports = async (req, res) => {
       for (const r of rows.filter((r) => r.kind === "update" && (r.coll === "jobs" || r.coll === "fin"))) { const k = r.at.slice(0, 16) + " " + r.coll + " " + nm(r.who) + " [" + ((r.info || {}).fields || []).join(",") + "]"; byMin[k] = (byMin[k] || 0) + 1; }
       return res.status(200).json({ since, settings, edits: Object.entries(byMin).filter(([, n]) => n >= 3).map(([k, n]) => k + " x" + n) });
     }
+    if (action === "deletedpeople") {
+      // q = fromISO~toISO : people deleted in that window with their old crew, plan and partner (first names only), plus crew names removed then
+      if (!process.env.CRON_SECRET || req.headers.authorization !== "Bearer " + process.env.CRON_SECRET) return res.status(401).json({ error: "Not allowed" });
+      const [fromT, toT] = String(req.query.q || "").split("~");
+      const aud = await sb(`/rest/v1/audit?at=gte.${encodeURIComponent(fromT)}&at=lte.${encodeURIComponent(toT)}&coll=in.(staff,settings)&select=at,kind,coll,doc_id,info&order=at.asc`);
+      const pay = ((await sb("/rest/v1/docs?coll=eq.fin&id=eq.payroll&select=data"))[0] || {}).data || {};
+      const people = aud.filter((a) => a.coll === "staff" && a.kind === "delete").map((a) => { const b = a.info.before || {}; return { id: a.doc_id.slice(0, 8), at: a.at.slice(0, 19), name: String(b.name || "").split(" ")[0], crew: b.crew, partner: b.partner, plans: ((pay.rates || {})[a.doc_id] || {}).plans || null, rate: ((pay.rates || {})[a.doc_id] || {}).rate }; });
+      const crewTxt = aud.filter((a) => a.coll === "settings" && a.doc_id === "board").map((a) => ({ at: a.at.slice(0, 19), before: String(typeof a.info.before.crews === "string" ? a.info.before.crews : JSON.stringify(a.info.before.crews)).replace(/"(chat|members)": ?(""|\[\])(, )?/g, "") }));
+      return res.status(200).json({ people, crewTxt });
+    }
     if (action === "crewrestore") {
       // q = crewId~fromISO~toISO[~go]  Put back a deleted crew and the jobs/visits that "Delete crew" moved off it, from the activity log.
       // Without ~go it only reports (job ids, crews, what changed since). Jobs edited on crew/visits after the delete are skipped unless their crew is still empty.
