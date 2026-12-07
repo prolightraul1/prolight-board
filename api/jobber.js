@@ -676,6 +676,43 @@ module.exports = async (req, res) => {
       for (const r of rows.filter((r) => r.kind === "update" && (r.coll === "jobs" || r.coll === "fin"))) { const k = r.at.slice(0, 16) + " " + r.coll + " " + nm(r.who) + " [" + ((r.info || {}).fields || []).join(",") + "]"; byMin[k] = (byMin[k] || 0) + 1; }
       return res.status(200).json({ since, settings, edits: Object.entries(byMin).filter(([, n]) => n >= 3).map(([k, n]) => k + " x" + n) });
     }
+    if (action === "crewrestore") {
+      // q = crewId~fromISO~toISO[~go]  Put back a deleted crew and the jobs/visits that "Delete crew" moved off it, from the activity log.
+      // Without ~go it only reports (job ids, crews, what changed since). Jobs edited on crew/visits after the delete are skipped unless their crew is still empty.
+      if (!process.env.CRON_SECRET || req.headers.authorization !== "Bearer " + process.env.CRON_SECRET) return res.status(401).json({ error: "Not allowed" });
+      const [cid, fromT, toT, goTxt] = String(req.query.q || "").split("~"), go = goTxt === "go";
+      const aud = await sb(`/rest/v1/audit?at=gte.${encodeURIComponent(fromT)}&at=lte.${encodeURIComponent(toT)}&coll=in.(jobs,settings)&kind=eq.update&select=id,at,coll,doc_id,info&order=at.asc&limit=1000`);
+      const jobRows = aud.filter((a) => a.coll === "jobs" && ((a.info || {}).fields || []).includes("visits"));
+      const setRow = aud.find((a) => a.coll === "settings" && a.doc_id === "board" && ((a.info || {}).fields || []).includes("crews") && JSON.stringify(a.info.before.crews || "").includes(cid) && !JSON.stringify(a.info.after.crews || "").includes('"' + cid + '"') && !JSON.stringify(a.info.after.crews || "").includes('\\"' + cid + '\\"'));
+      const jobs = await allDocs("jobs"), byId = new Map(jobs.map((j) => [j.id, j.data]));
+      const later = await sb(`/rest/v1/audit?at=gt.${encodeURIComponent(toT)}&coll=eq.jobs&kind=eq.update&select=doc_id,at,info&order=at.asc&limit=5000`);
+      const txt = (x) => (typeof x === "string" ? x : JSON.stringify(x || ""));
+      const out = [], rows = [];
+      for (const a of jobRows) {
+        const j = byId.get(a.doc_id); if (!j) { out.push({ job: a.doc_id, skip: "job gone" }); continue; }
+        const bVis = txt(a.info.before.visits), bCrew = a.info.before.crew, aCrew = a.info.after.crew;
+        const onCrew = new Set(); const re = /"id":\s*"([^"]+)"[^{}]*?"crew":\s*"([^"]*)"|"crew":\s*"([^"]*)"[^{}]*?"id":\s*"([^"]+)"/g; let m;
+        while ((m = re.exec(bVis))) { const vid = m[1] || m[4], c = m[2] != null ? m[2] : m[3]; if (c === cid) onCrew.add(vid); }
+        const truncated = typeof a.info.before.visits === "string" && bVis.endsWith("...");
+        const to = bCrew === cid ? (aCrew || "") : "";
+        const edits = later.filter((l) => l.doc_id === a.doc_id && ((l.info || {}).fields || []).some((f) => f === "crew" || f === "visits"));
+        const visits = (j.visits || []).map((v) => { const x = { ...v }; const was = onCrew.has(v.id) || (truncated && bCrew === cid && !bVis.includes('"' + v.id + '"')); if (was && (x.crew || "") === to) x.crew = cid; return x; });
+        const changedVisits = visits.filter((v, i) => v.crew !== (j.visits || [])[i].crew).length;
+        const newCrew = bCrew === cid && (j.crew || "") === (aCrew || "") ? cid : j.crew;
+        const item = { job: a.doc_id, at: a.at.slice(0, 19), crewBefore: bCrew, crewAfterDelete: aCrew, crewNow: j.crew || "", visitsOnCrewBefore: onCrew.size, truncated, visitsToRestore: changedVisits, crewToRestore: newCrew !== j.crew, editedSince: edits.map((e) => e.at.slice(0, 16) + " " + e.info.fields.join(",")) };
+        out.push(item);
+        if (changedVisits || newCrew !== j.crew) rows.push({ coll: "jobs", id: a.doc_id, data: { ...j, crew: newCrew, visits, updatedAt: new Date().toISOString() } });
+      }
+      const board = ((await sb("/rest/v1/docs?coll=eq.settings&id=eq.board&select=data"))[0] || {}).data || {};
+      const hasCrew = (board.crews || []).some((c) => c.id === cid);
+      const crewPlan = hasCrew ? "already there" : (setRow ? "restore from log" : "no log row");
+      if (go) {
+        const put = [...rows];
+        if (!hasCrew) { let c = null; try { const arr = typeof setRow.info.before.crews === "string" ? null : setRow.info.before.crews; c = arr && arr.find((x) => x.id === cid); } catch (e) {} c = c || { id: cid, name: cid === "shipshape" ? "ShipShape" : cid, co: cid === "shipshape" ? "shipshape" : "prolight", members: [], chat: "" }; put.push({ coll: "settings", id: "board", data: { ...board, crews: [c, ...(board.crews || [])] } }); }
+        await putDocs(put);
+      }
+      return res.status(200).json({ go, crewPlan, jobs: out.length, restore: rows.length, out });
+    }
     if (action === "addhours") {
       // q = Name~rate~YYYY-MM-DD@HH:MM-HH:MM,YYYY-MM-DD@HH:MM-HH:MM[~dry]  (Eastern time; an end before the start runs past midnight)
       // Adds manual clock entries and pays them at that hourly rate on those days only; the person's plan is unchanged on other days.
